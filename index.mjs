@@ -1,10 +1,11 @@
 // OpenCode & Magpie provider plugin for Baidu DuMate Enterprise (百度搭子企业版).
 //
-// Chain (verified 2026-11-03 on an enterprise tenant):
+// Chain (verified 2026-12-29 with DuMate Desktop 1.0.105):
 //   enterprise session cookie (dumate_enterprise_sessionid)
 //     -> GET {TENANT_API}/v1/user               (whoami: tenantId, userId, displayName)
 //     -> GET {TENANT_API}/v1/user_token         (Bearer token, ~6h TTL)
-//     -> POST https://dumate-svc.baidu.com/gateway/apis/ais-v2/chat/completions
+//     -> POST https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions
+//        with the account, device and tracing context used by the desktop app
 //        (OpenAI-compatible; consumes the tenant's shared resource pool)
 //
 // Login methods:
@@ -18,22 +19,27 @@
 // (totalCredits/usedCredits/remainingCredits) plus today/month call stats.
 // The enterprise edition has no daily check-in (resource points are
 // organization-purchased), so no checkin hook is implemented on purpose.
-import { createDecipheriv } from "node:crypto"
+import { createDecipheriv, randomBytes, randomUUID } from "node:crypto"
 import { readFileSync, statSync } from "node:fs"
 import { join, dirname } from "node:path"
 
 const PROVIDER_ID = "dumate-enterprise"
 const PROVIDER_NAME = "百度搭子企业版"
-const GATEWAY_CHAT = "https://dumate-svc.baidu.com/gateway/apis/ais-v2/chat/completions"
-const GATEWAY_BASE = "https://dumate-svc.baidu.com/gateway/apis/ais-v2"
-const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/1.0.87 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
+const GATEWAY_CHAT = "https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions"
+const GATEWAY_BASE = "https://dumate-svc.baidu.com/gateway/apis/v1"
+const UA = "Bun/1.5.0 DumateApp/1.0.105.704"
+const DEVICE_ID_RE = /^1\|windows\.[0-9a-f]{64}$/i
 const TOKEN_TTL_MS = 30 * 60 * 1000 // proactive refresh; server gives ~6h
 const ENTERPRISE_API_PATH = "/api/dumate-enterprise/app" // fixed prefix on every tenant domain
 
 // Fallback catalog (mirrors POST /v1/model/list-all on an enterprise tenant).
 const FALLBACK_MODELS = [
-  { id: "kimi-k31", name: "Kimi-K3.1 Pro", context: 1048576, output: 1048576, reasoning: true },
+  { id: "kimi-k3.2-flash", name: "Kimi K3.2 Flash", context: 917504, output: 131072, reasoning: true },
+  { id: "minimax-m4", name: "MiniMax-M4", context: 1000000, output: 256000, reasoning: true },
+  { id: "ernie-v55-flash-preview", name: "ERNIE-5.5 Flash Preview", context: 1024000, output: 1024000, reasoning: true },
+  { id: "glm-54", name: "GLM-5.4", context: 1000000, output: 128000, reasoning: true },
+  { id: "qwen4-max", name: "Qwen-4 Max", context: 983000, output: 128000, reasoning: true },
+  { id: "kimi-k31", name: "Kimi-K3.1 Pro", context: 1048576, output: 128000, reasoning: true },
   { id: "glm-53", name: "GLM-5.3", context: 1000000, output: 128000, reasoning: true },
   { id: "glm-53-flash", name: "GLM-5.3 Flash", context: 1000000, output: 128000, reasoning: true },
   { id: "deepseek-v4-pro", name: "DeepSeek-V4 Pro", context: 1000000, output: 384000, reasoning: true },
@@ -82,6 +88,15 @@ function desktopUserDataDir() {
   if (v) return v
   return join(process.env.APPDATA ?? "", "qianfan-desktop-app")
 }
+function readDesktopDeviceId() {
+  try {
+    const configured = String(process.env.DUMATE_DEVICE_ID ?? "").trim()
+    if (configured && DEVICE_ID_RE.test(configured)) return configured
+    const p = join(desktopUserDataDir(), "qianfan_desk_xdg", "data", "sts", "device_id.json")
+    const id = String(JSON.parse(readFileSync(p, "utf8"))?.device_id ?? "").trim()
+    return DEVICE_ID_RE.test(id) ? id : ""
+  } catch { return "" }
+}
 // tenantApi = <enterpriseApiBaseUrl from auth.json> + the fixed app path
 function tenantApiFromBaseUrl(baseUrl) {
   const base = String(baseUrl ?? "").trim().replace(/\/+$/, "")
@@ -107,12 +122,15 @@ function readDesktopLogin() {
       ? auth.accountProfiles.find((p) => p?.profileId === auth.activeProfileId)
       : null
     const first = auth?.accountProfiles?.[0] ?? {}
+    const selected = profile ?? first
     return {
       cookies: arr,
-      accountId: String(first.bceAccountId ?? ""),
-      userId: String(first.bceUserId ?? ""),
-      tenantApi: tenantApiFromBaseUrl(auth?.enterpriseApiBaseUrl ?? first.enterpriseApiBaseUrl),
-      name: String(profile?.displayName ?? first.displayName ?? ""),
+      accountId: String(selected.bceAccountId ?? first.bceAccountId ?? ""),
+      userId: String(selected.bceUserId ?? first.bceUserId ?? ""),
+      tenantApi: tenantApiFromBaseUrl(
+        auth?.enterpriseApiBaseUrl ?? selected.enterpriseApiBaseUrl ?? first.enterpriseApiBaseUrl,
+      ),
+      name: String(selected.displayName ?? first.displayName ?? ""),
       source: "desktop",
     }
   } catch { return null }
@@ -303,6 +321,17 @@ export const DuMateEnterprisePlugin = async () => {
             const req = input instanceof Request ? input : null
             let bodyText = init?.body
             if (bodyText === undefined && req) bodyText = await req.clone().text()
+            try {
+              const payload = JSON.parse(bodyText)
+              if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+                payload.extra_parameters = {
+                  ...(payload.extra_parameters && typeof payload.extra_parameters === "object" ? payload.extra_parameters : {}),
+                  request_source: "qianfan-desk",
+                  user_domain_id: String(auth?.userId ?? ""),
+                }
+                bodyText = JSON.stringify(payload)
+              }
+            } catch { /* non-JSON bodies pass through unchanged */ }
             let cred
             try {
               cred = await fetchGatewayToken(cookieHeaderOf(cookies), tenantApi)
@@ -314,9 +343,19 @@ export const DuMateEnterprisePlugin = async () => {
               )
             }
             const headers = new Headers(init?.headers ?? req?.headers)
+            const accountId = String(auth?.accountId ?? "").trim()
+            const userId = String(auth?.userId ?? "").trim()
+            const deviceId = readDesktopDeviceId()
+            headers.set("Accept", headers.get("accept") || "*/*")
             headers.set("Authorization", `Bearer ${cred.token}`)
             headers.set("Content-Type", "application/json")
+            headers.set("User-Agent", UA)
             headers.set("X-Dumate-Prd-Source", "enterprise")
+            if (accountId) headers.set("X-Appbuilder-Dumate-Account-Id", accountId)
+            if (userId) headers.set("X-Dumate-Account-Id", userId)
+            if (deviceId) headers.set("X-Dumate-Device-Id", deviceId)
+            headers.set("X-Dumate-Request-Id", randomUUID())
+            headers.set("Traceparent", `00-${randomBytes(16).toString("hex")}-${randomBytes(8).toString("hex")}-01`)
             headers.set("X-Dumate-Tenant-Id", String(auth?.tenantId ?? process.env.DUMATE_ENTERPRISE_TENANT_ID ?? ""))
             headers.delete("x-api-key")
             headers.delete("content-length")
@@ -567,6 +606,7 @@ export const _internal = {
   iconFromPluginDir,
   iconFromDesktopApp,
   iconFromBundle,
+  readDesktopDeviceId,
   FALLBACK_MODELS,
   ENTERPRISE_API_PATH,
 }
